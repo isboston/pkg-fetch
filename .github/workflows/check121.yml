@@ -1,0 +1,57 @@
+name: Check Linux detection
+on:
+  push:
+    branches: [ci/121]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22, 24, 26]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          cache: yarn
+      - run: yarn install --ignore-engines
+      - run: yarn lint
+      - name: Reproduce without ldd or /lib
+        run: |
+          git restore --source=b03cc41 -- lib/system.ts
+          yarn build
+          root="$RUNNER_TEMP/isolated"
+          mkdir -p "$root/deps" "$root/tmp"
+          cp "$(command -v node)" "$root/node"
+          ldd "$root/node" | awk '$3 ~ /^\// {print $3}' | xargs -I{} cp -L {} "$root/deps/"
+          cp -L /lib64/ld-linux-x86-64.so.2 "$root/loader"
+          cp lib-es5/system.js "$root/"
+          echo "const actual=require('./system').hostPlatform; console.log('platform:',actual);require('assert').strictEqual(actual,process.argv[2]);" > "$root/check.js"
+          echo 'sudo chroot --userspec=65534:65534 "$RUNNER_TEMP/isolated" /loader --library-path /deps /node /check.js "$1"' > "$RUNNER_TEMP/check"
+          if bash "$RUNNER_TEMP/check" linux > /tmp/before 2>&1; then exit 1; fi
+          cat /tmp/before
+          grep -F "ENOENT: no such file or directory, scandir '/lib'" /tmp/before
+          git restore -- lib/system.ts
+      - name: Build and test Linux and musl detection
+        run: |
+          yarn build
+          root="$RUNNER_TEMP/isolated"
+          cp lib-es5/system.js "$root/"
+          bash "$RUNNER_TEMP/check" linux
+          mkdir "$root/lib"
+          bash "$RUNNER_TEMP/check" linux
+          touch "$root/lib/libc.musl-x86_64.so.1"
+          bash "$RUNNER_TEMP/check" alpine
+          node -e "require('assert').strictEqual(require('./lib-es5/system').hostPlatform,'linux')"
+      - name: Check patches
+        run: ./scripts/test_patch.sh node${{ matrix.node }}
+      - name: Test on Alpine
+        if: matrix.node == 22 && !cancelled()
+        run: docker run --rm -v "$PWD/lib-es5:/pkg:ro" node:22-alpine node -e "require('assert').strictEqual(require('/pkg/system').hostPlatform,'alpine')"
